@@ -1,5 +1,5 @@
 // Lodestar service worker: offline app shell + offline map tiles. Never caches /api (account data). No analytics, no tracking.
-const VERSION = 'ls-shell-v8';
+const VERSION = 'ls-shell-v9';
 const TILE_CACHE = 'ls-tiles-v1';
 const RUNTIME = 'ls-runtime-v1';
 const RUNTIME_MAX = 3000;

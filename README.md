@@ -36,6 +36,13 @@ When you change app files, bump `VERSION` in `public/sw.js` so installed copies 
 - Moderation (no admin UI yet): reports are stored in `trail_reports`; a trail with 5+ distinct reports is hidden from other users automatically. See the SQL note in the migration file.
 - Tests: `node tests/test-trails.mjs` (API) and `node tests/test-trails-ui.mjs` (UI + screenshots) against `tests/dev-server.mjs`.
 
+## Place search
+- The Explore search bar geocodes cities, full addresses, US ZIP codes, US/Canadian states and provinces, and park or trail names.
+- Autocomplete is served by `POST /api/geocode` (signed-in, CSRF/origin checked), which proxies [Nominatim](https://operations.osmfoundation.org/policies/nominatim/) with a Lodestar User-Agent, a 14-day Postgres cache, and a ~1 request/second outbound cap.
+- Picking a result flies the map there (states stay zoomed out; ZIPs and addresses go local), then loads OSM trails and community trails for the view. A whole state is not fetched at once — you're asked to zoom in or tap **Search this view**. **Download this area** opens the existing offline-area tool.
+- Recent searches are stored on-device (`recentSearches` in IndexedDB) and cleared on sign-out.
+- Tests: `NOMINATIM_URL=http://127.0.0.1:8799 NOMINATIM_GAP_MS=0` with `tests/nominatim-mock.mjs`, then `node tests/test-geocode.mjs` and `node tests/test-search-ui.mjs`.
+
 ## Data & credits
 Map data © OpenStreetMap contributors (ODbL). Vector tiles: OpenFreeMap / OpenMapTiles. USGS The National Map (public domain). AWS Terrain Tiles. OpenTopoMap (CC-BY-SA). Nominatim search. MapLibre GL JS (BSD-3).
 Not affiliated with AllTrails or onX.

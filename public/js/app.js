@@ -1,7 +1,7 @@
 // Lodestar — off-grid trail maps. Data is cached on-device and synced privately to the signed-in account.
 import * as G from './geo.js';
 import { db, uid } from './db.js';
-import { acct, restoreSession, verifySession, signIn, signUp, signOut, changePassword, updateName, deleteAccount, recoverPassword, generateRecovery, syncNow, pendingCount } from './account.js';
+import { acct, api, restoreSession, verifySession, signIn, signUp, signOut, changePassword, updateName, deleteAccount, recoverPassword, generateRecovery, syncNow, pendingCount } from './account.js';
 import { buildStyle, RASTERS } from './style.js';
 import { fetchOverpass, difficultyFor, DIFF_LABEL, poisNear, nearestParking } from './trails.js';
 import { planDownload, downloadArea, deleteArea, refreshAreaData, MAX_TILES, MAX_AREA_KM2, TILE_CACHE } from './offline.js';
@@ -122,6 +122,7 @@ async function loadAll() {
   st.waypoints = await db.all('waypoints');
   st.vehicle = (await db.get('profile', 'vehicle')) || null;
   st.ctrails = new Map((await CT.cached()).map(t => [t.id, t]));
+  st.recents = await db.kvGet('recentSearches', []);
   refreshOverlays(); updateVehiclePill();
 }
 // Re-read synced data after a pull from the server and refresh whatever is on screen.
@@ -144,8 +145,10 @@ function rebuildData(datas) {
   if (datas) st._datas = datas;
   st.data = d;
 }
+let trailLoadSeq = 0;
 async function loadVisibleTrails(quiet = false) {
   if (!navigator.onLine) { toast('You\'re offline. Showing trails from saved areas.'); return; }
+  const seq = ++trailLoadSeq;
   const b = map.getBounds(); let bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
   const km2 = G.bboxArea(bbox) / 1e6;
   if (km2 > 900) { // clamp to a ~30 km box around center to be kind to Overpass
@@ -156,10 +159,15 @@ async function loadVisibleTrails(quiet = false) {
   st.loading = true; if (st.view?.name === 'explore') renderExplore();
   try {
     const data = await fetchOverpass(bbox);
+    if (seq !== trailLoadSeq) return;
     st.live = data; await db.kvSet('liveData', data);
     rebuildData(); refreshOverlays();
     if (!quiet) toast(`${data.trails.length} trails found`);
-  } catch (e) { toast('Couldn\'t load trails right now. Try again in a moment.'); console.warn(e); }
+  } catch (e) {
+    if (seq !== trailLoadSeq) return;
+    toast('Couldn\'t load trails right now. Try again in a moment.'); console.warn(e);
+  }
+  if (seq !== trailLoadSeq) return;
   st.loading = false; if (st.view?.name === 'explore') renderExplore();
 }
 const trailById = id => st.data.trails.get(id) || st.favorites.get(id)?.trail;
@@ -281,9 +289,7 @@ function wireChrome() {
   $('#vehiclePill').onclick = () => editVehicle();
   $$('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === S.mode));
   $$('#tabbar button').forEach(b => b.onclick = () => { if (st.plan && b.dataset.tab !== 'saved') endPlan(); st.viewStack = []; show(b.dataset.tab, {}, false); if (sheet.get() === 'peek' && b.dataset.tab !== 'explore') sheet.set('half'); });
-  $('#searchForm').onsubmit = e => { e.preventDefault(); $('#q').blur(); doSearch($('#q').value.trim()); };
-  $('#q').addEventListener('input', () => { if (!$('#q').value) { st.query = ''; st.places = []; if (st.view?.name === 'explore') renderExplore(); } });
-  $('#q').addEventListener('focus', () => { if (st.view?.name !== 'explore') show('explore', {}, false); });
+  wireSearch();
   $('#btnLayers').onclick = layersSheet;
   $('#btnLocate').onclick = () => setLocate(st.locate === 0 ? 1 : st.locate === 1 ? 2 : 0);
   $('#btnCompass').onclick = () => { if (st.locate === 2) setLocate(1); map.easeTo({ bearing: 0, pitch: 0 }); };
@@ -334,8 +340,11 @@ function renderExplore() {
   const f = st.filters, drv = S.mode === 'drive';
   const acts = drv ? [] : [['all', 'All'], ['hike', '🥾 Hike'], ['walk', '🚶 Walk'], ['run', '🏃 Run'], ['bike', '🚲 Bike']];
   paint(`
-    <div class="peek-row" style="margin-bottom:8px"><div><div style="font-weight:700;font-size:20px;letter-spacing:-.02em" id="exTitle">${drv ? 'Drive routes' : 'Trails'} nearby</div>${drv ? `<div class="sub drive-sub">${st.vehicle ? '🚙 Driving: ' + esc(vehicleName(st.vehicle)) : '<a href="#" id="exAddVeh">Add your vehicle</a> to flag routes that need 4WD'}</div>` : ''}<div class="sub" id="exSub"></div></div>
+    <div class="peek-row" style="margin-bottom:8px"><div><div style="font-weight:700;font-size:20px;letter-spacing:-.02em" id="exTitle">${st.searched ? (drv ? 'Drive routes' : 'Trails') + ' near ' + esc(st.searched.name) : (drv ? 'Drive routes' : 'Trails') + ' nearby'}</div>${drv ? `<div class="sub drive-sub">${st.vehicle ? '🚙 Driving: ' + esc(vehicleName(st.vehicle)) : '<a href="#" id="exAddVeh">Add your vehicle</a> to flag routes that need 4WD'}</div>` : ''}<div class="sub" id="exSub"></div></div>
       <button class="btn" id="btnArea" style="height:36px;font-size:14px;padding:0 12px">${st.loading ? 'Loading…' : '↻ Search area'}</button></div>
+    ${st.searched ? `<div class="note search-place" id="exPlace"><div>${st.wideSearch ? `<b>${esc(st.searched.name)}</b> is a large area. Zoom the map in on a park or town, then load trails — a whole state is too big to fetch at once.` : `<b>${esc(st.searched.name)}</b>${st.searched.sub ? '<div class="muted">' + esc(st.searched.sub) + '</div>' : ''}`}</div>
+      ${st.wideSearch ? '<button class="btn primary block" id="exSearchView" style="margin-top:10px">Search this view</button>' : ''}
+      <div class="row" style="margin-top:8px"><button class="btn" id="exDlPlace">${ICON.dl} Download this area</button><button class="btn" id="exClearPlace">Clear</button></div></div>` : ''}
     <div class="row ct-row"><button class="btn" id="exCreate">${ICON.plus} Create trail</button><button class="btn" id="exCommunity">🌐 Community</button></div>
     <div class="chips">${drv ? (st.vehicle ? chip('✓ Fits my vehicle', f.fits, 'data-flag="fits"') : '') + chip('⛰️ 4WD / hard', f.fourwd, 'data-flag="fourwd"') : ''}${acts.map(([k, l]) => chip(l, f.activity === k, `data-act="${k}"`)).join('')}
       ${[[-1, 'Any difficulty'], [0, 'Easy'], [1, 'Moderate'], [2, 'Hard']].map(([k, l]) => chip(l, f.diff === k, `data-diff="${k}"`)).join('')}</div>
@@ -345,9 +354,12 @@ function renderExplore() {
     <div id="places"></div>
     <div class="list" id="trailList"></div>
     <p class="muted" style="margin-top:18px">Trail data © OpenStreetMap contributors. Conditions change — check local rules, closures, and land ownership before you go. Offroad: stay on legal routes.</p>`);
-  $('#btnArea').onclick = () => loadVisibleTrails();
+  $('#btnArea').onclick = () => { st.wideSearch = null; loadVisibleTrails(); };
   $('#exCreate').onclick = () => startCreateTrail();
   $('#exCommunity').onclick = () => show('community');
+  $('#exSearchView')?.addEventListener('click', () => { st.wideSearch = null; loadVisibleTrails(); refreshCommunityNearMap(); });
+  $('#exDlPlace')?.addEventListener('click', () => downloadSearchedArea());
+  $('#exClearPlace')?.addEventListener('click', () => { st.searched = null; st.wideSearch = null; st.query = ''; $('#q').value = ''; renderExplore(); });
   const av = $('#exAddVeh'); if (av) av.onclick = e => { e.preventDefault(); editVehicle(); };
   $$('[data-act]').forEach(b => b.onclick = () => { f.activity = b.dataset.act; renderExplore(); });
   $$('[data-diff]').forEach(b => b.onclick = () => { f.diff = +b.dataset.diff; renderExplore(); });
@@ -380,32 +392,164 @@ function renderList() {
   el.innerHTML = list.slice(0, 60).map(trailCard).join('') + (list.length > 60 ? `<p class="muted">Showing 60 of ${list.length}. Zoom in or filter to narrow down.</p>` : '');
   $$('[data-trail]', el).forEach(b => b.onclick = () => show('trail', { id: b.dataset.trail }));
 }
-async function doSearch(q) {
-  st.query = ''; st.places = [];
-  if (!q) { renderExplore(); return; }
-  const ql = q.toLowerCase();
-  const local = [...st.data.trails.values()].filter(t => t.name.toLowerCase().includes(ql));
-  for (const p of st.data.pois.values()) if (p.name && p.name.toLowerCase().includes(ql)) st.places.push({ name: p.name, sub: POI_LABEL[p.kind] + ' · saved data', icon: POI_EMOJI[p.kind], center: [p.lon, p.lat] });
-  for (const w of st.waypoints || []) if (w.name.toLowerCase().includes(ql)) st.places.push({ name: w.name, sub: 'Your waypoint', icon: WPT_ICONS[w.icon] || '📍', center: [w.lon, w.lat] });
-  for (const a of st.areas) if (a.name.toLowerCase().includes(ql)) st.places.push({ name: a.name, sub: 'Offline area', icon: '⬇︎', bbox: a.bbox });
-  if (local.length) st.query = q;
+const SUG_ICON = { state: '🗺️', county: '🗺️', country: '🗺️', city: '🏘️', zip: '📮', address: '📍', park: '🌲', trail: '🥾', place: '📍', recent: '🕒' };
+const isWidePlace = p => p && (p.kind === 'state' || p.kind === 'country' || (p.bbox && G.bboxArea(p.bbox) / 1e6 > 5000 && !['city', 'zip', 'address', 'trail'].includes(p.kind)));
+
+function wireSearch() {
+  const inp = $('#q'), form = $('#searchForm');
+  form.onsubmit = e => { e.preventDefault(); submitSearch(); };
+  inp.addEventListener('input', () => { $('#qClear').hidden = !inp.value; if (!inp.value) { st.query = ''; st._sug = null; showSuggest(); } else scheduleSuggest(); });
+  inp.addEventListener('focus', () => { if (st.view?.name !== 'explore') show('explore', {}, false); showSuggest(); });
+  inp.addEventListener('keydown', e => {
+    const items = $$('#suggest .sug[data-i]');
+    if (e.key === 'Escape') { hideSuggest(); inp.blur(); return; }
+    if (e.key === 'ArrowDown' && items.length) { e.preventDefault(); moveSug(1); }
+    if (e.key === 'ArrowUp' && items.length) { e.preventDefault(); moveSug(-1); }
+  });
+  $('#qClear').onclick = () => { inp.value = ''; $('#qClear').hidden = true; st.query = ''; st.places = []; hideSuggest(); inp.focus(); if (st.view?.name === 'explore') renderExplore(); };
+  document.addEventListener('pointerdown', e => { if (!form.contains(e.target) && !$('#suggest').contains(e.target)) hideSuggest(); });
+}
+function moveSug(dir) {
+  const items = $$('#suggest .sug[data-i]'); if (!items.length) return;
+  let i = items.findIndex(b => b.classList.contains('on'));
+  i = (i + dir + items.length) % items.length;
+  items.forEach((b, n) => b.classList.toggle('on', n === i));
+  items[i].scrollIntoView({ block: 'nearest' });
+  st._sugHi = i;
+}
+let sugTimer = 0, sugSeq = 0;
+function scheduleSuggest() { clearTimeout(sugTimer); sugTimer = setTimeout(() => showSuggest($('#q').value.trim()), 320); }
+function hideSuggest() { const el = $('#suggest'); if (el) { el.hidden = true; el.innerHTML = ''; } $('#q')?.setAttribute('aria-expanded', 'false'); }
+
+function localSuggest(q) {
+  if (!q) return [];
+  const ql = q.toLowerCase(), out = [];
+  for (const t of st.data.trails.values()) if (t.name && t.name.toLowerCase().includes(ql) && !t.name.startsWith('Unnamed')) out.push({ name: t.name, sub: (G.fmtDist(t.len) || '') + ' · trail in this map', icon: t.activities?.offroad ? '🚙' : t.activities?.bike ? '🚲' : '🥾', trailId: t.id, center: t.start || t.center, bbox: t.bbox, kind: 'trail' });
+  for (const p of st.data.pois.values()) if (p.name && p.name.toLowerCase().includes(ql)) out.push({ name: p.name, sub: (POI_LABEL[p.kind] || 'Place') + ' · saved data', icon: POI_EMOJI[p.kind] || '📍', center: [p.lon, p.lat], kind: 'place' });
+  for (const w of st.waypoints || []) if (w.name.toLowerCase().includes(ql)) out.push({ name: w.name, sub: 'Your waypoint', icon: WPT_ICONS[w.icon] || '📍', center: [w.lon, w.lat], kind: 'place', wptId: w.id });
+  for (const a of st.areas) if (a.name.toLowerCase().includes(ql)) out.push({ name: a.name, sub: 'Offline area', icon: '⬇︎', bbox: a.bbox, kind: 'place' });
+  return out.slice(0, 6);
+}
+
+async function showSuggest(q) {
+  const el = $('#suggest'); if (!el) return;
+  const query = (q ?? $('#q').value).trim();
+  $('#qClear').hidden = !$('#q').value;
+  if (document.activeElement !== $('#q') && !query) { hideSuggest(); return; }
+  if (st.view?.name !== 'explore') show('explore', {}, false);
+  const recents = (st.recents || []).slice(0, 8);
+  if (!query) {
+    if (!recents.length) { hideSuggest(); return; }
+    paintSuggest([{ label: 'Recent' }, ...recents.map(p => ({ ...p, recent: true }))], 'Recent searches on this device.');
+    return;
+  }
+  const local = localSuggest(query);
+  paintSuggest([
+    ...(local.length ? [{ label: 'On this map' }, ...local] : []),
+    { label: 'Places', loading: true },
+  ]);
+  if (!navigator.onLine) {
+    const rows = local.length ? [{ label: 'On this map' }, ...local] : [];
+    if (!rows.length) paintSuggest([], 'You are offline. Search covers saved trails, places and recent searches.');
+    else paintSuggest(rows);
+    return;
+  }
+  const seq = ++sugSeq;
+  try {
+    const { places } = await api('geocode', { method: 'POST', body: { q: query.slice(0, 100) } });
+    if (seq !== sugSeq || $('#q').value.trim() !== query) return;
+    const seen = new Set(local.map(p => p.name.toLowerCase()));
+    const remote = (places || []).filter(p => !seen.has(p.name.toLowerCase()));
+    const rows = [];
+    if (local.length) rows.push({ label: 'On this map' }, ...local);
+    if (remote.length) rows.push({ label: 'Places' }, ...remote);
+    paintSuggest(rows, rows.length ? '' : `No matches for “${query}”. Try a city, ZIP code, state or park name.`);
+  } catch (e) {
+    if (seq !== sugSeq) return;
+    const rows = local.length ? [{ label: 'On this map' }, ...local] : [];
+    paintSuggest(rows, e.status === 429 ? 'Search is busy. Try again in a moment.' : (e.message || 'Could not look that up.'));
+  }
+}
+function paintSuggest(rows, empty) {
+  const el = $('#suggest'); if (!el) return;
+  st._sug = rows.filter(r => !r.label);
+  if (!rows.length && !empty) { hideSuggest(); return; }
+  el.hidden = false; $('#q').setAttribute('aria-expanded', 'true');
+  let i = 0;
+  el.innerHTML = rows.map(r => r.label
+    ? `<div class="sug-label">${esc(r.label)}${r.loading ? '…' : ''}</div>`
+    : `<button type="button" class="sug" role="option" data-i="${i++}"><div class="thumb">${r.icon || SUG_ICON[r.kind] || (r.recent ? SUG_ICON.recent : '📍')}</div><div class="body"><div class="title">${esc(r.name)}</div><div class="meta">${esc([({ zip: 'ZIP code', state: 'State', city: 'City', park: 'Park', trail: 'Trail', address: 'Address', county: 'County' }[r.kind] || (r.recent ? 'Recent' : '')), r.sub].filter(Boolean).join(' · '))}</div></div></button>`
+  ).join('') + (empty ? `<div class="sug-empty">${esc(empty)}</div>` : '');
+  $$('.sug[data-i]', el).forEach(b => b.onclick = () => pickSuggest(+b.dataset.i));
+}
+function pickSuggest(i) {
+  const p = st._sug?.[i]; if (!p) return;
+  if (p.trailId) { hideSuggest(); $('#q').blur(); show('trail', { id: p.trailId }); return; }
+  if (p.wptId) { hideSuggest(); $('#q').blur(); show('waypoint', { id: p.wptId }); return; }
+  goToSearchedPlace(p);
+}
+function submitSearch() {
+  const q = $('#q').value.trim();
+  const items = $$('#suggest .sug[data-i]');
+  const hi = items.findIndex(b => b.classList.contains('on'));
+  if (hi >= 0) return pickSuggest(+items[hi].dataset.i);
+  if (st._sug?.length) return pickSuggest(0);
+  if (q) showSuggest(q); else hideSuggest();
+}
+
+async function rememberSearch(p) {
+  const rec = { name: p.name, sub: p.sub, kind: p.kind, center: p.center, bbox: p.bbox, zoom: p.zoom, icon: SUG_ICON[p.kind] || '📍' };
+  const key = (rec.name + '|' + (rec.sub || '')).toLowerCase();
+  const next = [rec, ...(st.recents || []).filter(x => (x.name + '|' + (x.sub || '')).toLowerCase() !== key)].slice(0, 8);
+  st.recents = next;
+  try { await db.kvSet('recentSearches', next); } catch { }
+}
+function goToSearchedPlace(p) {
+  hideSuggest();
+  $('#q').value = p.name; $('#qClear').hidden = false; $('#q').blur();
+  st.places = []; st.query = ''; st.searched = p; st.wideSearch = isWidePlace(p) ? p : null;
+  trailLoadSeq++; st.loading = false;
+  if (st.locate) setLocate(0, true);
+  rememberSearch(p);
   show('explore', {}, false);
-  if (navigator.onLine) {
-    try {
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=us,ca&q=${encodeURIComponent(q)}`, { headers: { 'Accept-Language': 'en' } });
-      const js = await r.json();
-      for (const p of js) st.places.push({ name: p.name || p.display_name.split(',')[0], sub: p.display_name.split(',').slice(1, 4).join(',').trim(), icon: /park|nature|forest|wood/.test(p.type + p.class) ? '🌲' : p.class === 'highway' ? '🛣️' : p.class === 'place' ? '🏘️' : '📍', center: [+p.lon, +p.lat], bbox: p.boundingbox ? [+p.boundingbox[2], +p.boundingbox[0], +p.boundingbox[3], +p.boundingbox[1]] : null });
-    } catch { }
-  } else if (!st.places.length && !local.length) toast('Offline: search covers saved trails, places and waypoints.');
-  renderPlaces(); renderList();
-  if (sheet.get() === 'peek') sheet.set('half');
-}
-function gotoPlace(p) {
-  if (p.bbox && G.bboxArea(p.bbox) > 2e5) fitTo(p.bbox); else map.flyTo({ center: p.center, zoom: 13.5, duration: 900 });
-  st.places = []; st.query = ''; $('#q').value = '';
-  map.once('moveend', () => { if (navigator.onLine) loadVisibleTrails(true); renderExplore(); });
+  const wide = !!st.wideSearch;
+  if (p.bbox && (wide || G.bboxArea(p.bbox) > 2e5)) fitTo(p.bbox);
+  else if (p.center) map.flyTo({ center: p.center, zoom: p.zoom || 13.5, duration: 900 });
   sheet.set('peek');
+  map.once('moveend', () => {
+    if (st.view?.name === 'explore') renderExplore();
+    if (!wide && navigator.onLine) { loadVisibleTrails(false); refreshCommunityNearMap(); }
+    else if (!navigator.onLine) toast('You are offline. Showing trails already saved on this device.');
+    else toast(`${p.name} is a large area. Zoom in, then tap Search this view.`);
+  });
 }
+async function refreshCommunityNearMap() {
+  if (!map || !S.showCommunity || !navigator.onLine || !acct.user) return;
+  try {
+    const c = map.getCenter(), b = map.getBounds();
+    const km = Math.min(400, Math.max(20, CT.hav([b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]) / 1000 / 2));
+    const { trails } = await CT.listNear([c.lng, c.lat], { radiusKm: km });
+    st.ctrails = new Map((await CT.cached()).map(t => [t.id, t]));
+    for (const t of trails) st.ctrails.set(t.id, t);
+    refreshCommunityLayer();
+  } catch { }
+}
+function downloadSearchedArea() {
+  const p = st.searched; if (!p) return show('newArea', {});
+  let bbox = p.bbox;
+  if (!bbox && p.center) { const pad = p.kind === 'address' || p.kind === 'zip' ? 0.04 : 0.12; bbox = [p.center[0] - pad, p.center[1] - pad, p.center[0] + pad, p.center[1] + pad]; }
+  if (!bbox) return show('newArea', { name: p.name });
+  if (G.bboxArea(bbox) / 1e6 > MAX_AREA_KM2) {
+    // State-sized downloads aren't allowed in one go — open the tool on the current view so they can shrink the box.
+    const b = map.getBounds();
+    show('newArea', { bbox: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()], name: p.name });
+    toast('That area is large — shrink the box around the park or town you need.', 3600);
+    return;
+  }
+  show('newArea', { bbox, name: p.name });
+}
+function doSearch(q) { $('#q').value = q || ''; submitSearch(); }
+function gotoPlace(p) { goToSearchedPlace(p); }
 
 // ---------------- trail detail ----------------
 const CONDITIONS = ['Dry', 'Muddy', 'Wet', 'Snow', 'Icy', 'Flooded', 'Overgrown', 'Downed trees', 'Rutted', 'Washed out', 'Bugs', 'Closed'];

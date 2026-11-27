@@ -5,6 +5,7 @@ for (const line of fs.readFileSync(path.join(root, '.env.local'), 'utf8').split(
 const auth = (await import(path.join(root, 'api/auth/[action].js'))).default;
 const sync = (await import(path.join(root, 'api/sync.js'))).default;
 const trails = (await import(path.join(root, 'api/trails.js'))).default;
+const geocode = (await import(path.join(root, 'api/geocode.js'))).default;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
 const PORT = +process.env.PORT || 8788;
 http.createServer(async (req, res) => {
@@ -13,6 +14,7 @@ http.createServer(async (req, res) => {
   if ((m = u.pathname.match(/^\/api\/auth\/([a-z]+)$/))) { req.query = { action: m[1] }; return auth(req, res); }
   if (u.pathname === '/api/sync') { req.query = {}; return sync(req, res); }
   if (u.pathname === '/api/trails') { req.query = {}; return trails(req, res); }
+  if (u.pathname === '/api/geocode') { req.query = {}; return geocode(req, res); }
   let f = path.join(root, 'public', decodeURIComponent(u.pathname));
   if (!f.startsWith(path.join(root, 'public'))) { res.statusCode = 403; return res.end(); }
   if (fs.existsSync(f) && fs.statSync(f).isDirectory()) f = path.join(f, 'index.html');
